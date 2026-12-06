@@ -2,6 +2,8 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
 permissions:
@@ -16,7 +18,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Honeycomb Buildevents
-        if: env.HONEYCOMB_API_KEY != '' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' && github.actor != 'dependabot[bot]'))
+        if: github.event_name != 'merge_group' && env.HONEYCOMB_API_KEY != '' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' && github.actor != 'dependabot[bot]'))
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -42,19 +44,96 @@ jobs:
       - name: Check sandbox documentation
         run: test -s README.md
       - name: Check pull request whitespace
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: git diff --check "$BASE_SHA"...HEAD
 
   security-delta:
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
     uses: jae-labs/.github/.github/workflows/security-delta-reusable.yml@d449f31d3130e9be84418e1151ad0bbcd6bf7966
+
+  pr-security-advisory:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    uses: jae-labs/.github/.github/workflows/security-advisory-reusable.yml@226dd5886d955e7e74351369ec09401d051683a4
+
+  pr-license-report:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    uses: jae-labs/.github/.github/workflows/license-report-reusable.yml@3de011aa6d2feb5e6067f70cd0dfd0659ea82783
+
+  workflow-audit:
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    uses: ./.github/workflows/workflow-audit.yml
+
+  codeql-result:
+    name: Verify CodeQL result
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - run: node --test .github/scripts/check-codeql.test.mjs
+      - run: node .github/scripts/check-codeql.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  codeql-delta:
+    name: CodeQL baseline comparison
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+      - name: Check out base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          path: base
+          persist-credentials: false
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - run: node --test candidate/.github/scripts/compare-codeql.test.mjs
+      - name: Compare CodeQL on base and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scan_dir=$(mktemp -d "$RUNNER_TEMP/codeql-delta.XXXXXX")
+          trap 'rm -rf -- "$scan_dir"' EXIT
+          archive="$scan_dir/bundle.tar.zst"
+          curl -fsSL --retry 2 --max-time 180 \
+            -o "$archive" https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.6/codeql-bundle-linux64.tar.zst
+          printf '%s  %s\n' ebdb5704296af9751b378a03b24fe1f7ede5727455905bb64a9a82939beb1b4b "$archive" | sha256sum --check --status
+          tar --zstd -xf "$archive" -C "$scan_dir"
+          for side in base candidate; do
+            cli="$scan_dir/codeql/codeql"
+            if ! "$cli" database create "$scan_dir/$side-db" --language=actions \
+                --source-root="$GITHUB_WORKSPACE/$side" --threads=2 > "$scan_dir/create.log" 2>&1 ||
+               ! "$cli" database analyze "$scan_dir/$side-db" \
+                'codeql/actions-queries:codeql-suites/actions-code-scanning.qls' \
+                --format=sarifv2.1.0 --output="$scan_dir/$side.sarif" --threads=2 > "$scan_dir/analyze.log" 2>&1; then
+              echo "::error::CodeQL analysis did not complete for $side."
+              exit 1
+            fi
+          done
+          node candidate/.github/scripts/compare-codeql.mjs "$scan_dir/base.sarif" "$scan_dir/candidate.sarif"
 
   repository-checks:
     name: CI Gate
     if: ${{ always() }}
-    needs: [checks, security-delta]
+    needs: [checks, security-delta, pr-security-advisory, pr-license-report, workflow-audit, codeql-result, codeql-delta]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -64,6 +143,8 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: |
           jq -e --arg event "$GITHUB_EVENT_NAME" '
-            (.["security-delta"].result == (if $event == "pull_request" then "success" else "skipped" end))
-            and (del(.["security-delta"]) | all(.[]; .result == "success"))
+            .["checks"].result == "success" and
+            .["codeql-result"].result == (if $event == "pull_request" then "success" else "skipped" end) and
+            (del(.["checks"], .["codeql-result"]) | all(.[]; .result ==
+              (if $event == "pull_request" or $event == "merge_group" then "success" else "skipped" end)))
           ' <<< "$RESULTS" > /dev/null
