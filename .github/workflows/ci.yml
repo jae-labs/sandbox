@@ -67,7 +67,7 @@ jobs:
 
   codeql-result:
     name: Verify CodeQL result
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -84,10 +84,56 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+  codeql-delta:
+    name: CodeQL baseline comparison
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    steps:
+      - name: Check out base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          path: base
+          persist-credentials: false
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: candidate
+          persist-credentials: false
+      - run: node --test candidate/.github/scripts/compare-codeql.test.mjs
+      - name: Compare CodeQL on base and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scan_dir=$(mktemp -d "$RUNNER_TEMP/codeql-delta.XXXXXX")
+          trap 'rm -rf -- "$scan_dir"' EXIT
+          archive="$scan_dir/bundle.tar.zst"
+          curl -fsSL --retry 2 --max-time 180 \
+            -o "$archive" https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.27.6/codeql-bundle-linux64.tar.zst
+          printf '%s  %s\n' ebdb5704296af9751b378a03b24fe1f7ede5727455905bb64a9a82939beb1b4b "$archive" | sha256sum --check --status
+          tar --zstd -xf "$archive" -C "$scan_dir"
+          for side in base candidate; do
+            cli="$scan_dir/codeql/codeql"
+            if ! "$cli" database create "$scan_dir/$side-db" --language=actions \
+                --source-root="$GITHUB_WORKSPACE/$side" --threads=2 > "$scan_dir/create.log" 2>&1 ||
+               ! "$cli" database analyze "$scan_dir/$side-db" \
+                'codeql/actions-queries:codeql-suites/actions-code-scanning.qls' \
+                --format=sarifv2.1.0 --output="$scan_dir/$side.sarif" --threads=2 > "$scan_dir/analyze.log" 2>&1; then
+              echo "::error::CodeQL analysis did not complete for $side."
+              exit 1
+            fi
+          done
+          node candidate/.github/scripts/compare-codeql.mjs "$scan_dir/base.sarif" "$scan_dir/candidate.sarif"
+
   repository-checks:
     name: CI Gate
     if: ${{ always() }}
-    needs: [checks, security-delta, pr-security-advisory, pr-license-report, workflow-audit, codeql-result]
+    needs: [checks, security-delta, pr-security-advisory, pr-license-report, workflow-audit, codeql-result, codeql-delta]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
@@ -98,6 +144,7 @@ jobs:
         run: |
           jq -e --arg event "$GITHUB_EVENT_NAME" '
             .["checks"].result == "success" and
-            (del(.["checks"]) | all(.[]; .result ==
+            .["codeql-result"].result == (if $event == "pull_request" then "success" else "skipped" end) and
+            (del(.["checks"], .["codeql-result"]) | all(.[]; .result ==
               (if $event == "pull_request" or $event == "merge_group" then "success" else "skipped" end)))
           ' <<< "$RESULTS" > /dev/null
