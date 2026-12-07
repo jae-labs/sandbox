@@ -2,8 +2,6 @@ name: CI
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, edited]
-  merge_group:
-    types: [checks_requested]
   push:
     branches: [main]
 permissions:
@@ -18,7 +16,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Honeycomb Buildevents
-        if: github.event_name != 'merge_group' && env.HONEYCOMB_API_KEY != '' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' && github.actor != 'dependabot[bot]'))
+        if: env.HONEYCOMB_API_KEY != '' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' && github.actor != 'dependabot[bot]'))
         continue-on-error: true
         timeout-minutes: 1
         env:
@@ -44,25 +42,25 @@ jobs:
       - name: Check sandbox documentation
         run: test -s README.md
       - name: Check pull request whitespace
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        if: github.event_name == 'pull_request'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: git diff --check "$BASE_SHA"...HEAD
 
   security-delta:
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    if: github.event_name == 'pull_request'
     uses: jae-labs/.github/.github/workflows/security-delta-reusable.yml@d449f31d3130e9be84418e1151ad0bbcd6bf7966
 
   pr-security-advisory:
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    if: github.event_name == 'pull_request'
     uses: jae-labs/.github/.github/workflows/security-advisory-reusable.yml@226dd5886d955e7e74351369ec09401d051683a4
 
   pr-license-report:
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    if: github.event_name == 'pull_request'
     uses: jae-labs/.github/.github/workflows/license-report-reusable.yml@3de011aa6d2feb5e6067f70cd0dfd0659ea82783
 
   workflow-audit:
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    if: github.event_name == 'pull_request'
     uses: ./.github/workflows/workflow-audit.yml
 
   codeql-result:
@@ -86,7 +84,7 @@ jobs:
 
   codeql-delta:
     name: CodeQL baseline comparison
-    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 18
     permissions:
@@ -95,7 +93,7 @@ jobs:
       - name: Check out base
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
           path: base
           persist-credentials: false
       - name: Check out candidate
@@ -146,5 +144,5 @@ jobs:
             .["checks"].result == "success" and
             .["codeql-result"].result == (if $event == "pull_request" then "success" else "skipped" end) and
             (del(.["checks"], .["codeql-result"]) | all(.[]; .result ==
-              (if $event == "pull_request" or $event == "merge_group" then "success" else "skipped" end)))
+              (if $event == "pull_request" then "success" else "skipped" end)))
           ' <<< "$RESULTS" > /dev/null
