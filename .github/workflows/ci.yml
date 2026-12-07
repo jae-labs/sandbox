@@ -11,7 +11,7 @@ concurrency:
 jobs:
   shared-ci:
     name: Organization CI
-    uses: jae-labs/.github/.github/workflows/ci-baseline.yml@cfd6e5ae7e23b23f5f0965cad0483145a177c4f6
+    uses: jae-labs/.github/.github/workflows/ci-baseline.yml@7f25ce1d354202145904e981283935deb0e90b9e
     permissions:
       contents: read
       actions: read
@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Require organization CI to pass
-        uses: jae-labs/.github/.github/actions/ci-gate-results@cfd6e5ae7e23b23f5f0965cad0483145a177c4f6
+        uses: jae-labs/.github/.github/actions/ci-gate-results@7f25ce1d354202145904e981283935deb0e90b9e
         with:
           expected: '{"shared-ci":"success"}'
           actual: '{"shared-ci":"${{ needs.shared-ci.result }}"}'
