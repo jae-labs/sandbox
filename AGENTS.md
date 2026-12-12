@@ -14,6 +14,10 @@
 - All changes go through a pull request with passing `CI Gate`.
 - Never commit secrets or credentials.
 
+## Testing
+
+Follow the [JAE Labs testing guidelines](https://github.com/jae-labs/.github/blob/main/AGENTS.md#testing).
+
 ## Engineering Principles & Org Standards
 
 This repository follows the shared `jae-labs` engineering principles and baseline standards:
